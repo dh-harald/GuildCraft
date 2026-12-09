@@ -18,7 +18,17 @@ local ADDON_NAME, GC = ...
 _G.GuildCraft = GC
 
 GC.PREFIX  = "GCRAFT"
-GC.VERSION = "1.2.2"
+
+-- A verziót a packager írja a .toc-ba a kiadás tagjéből ("v1.2.3"); csomagolatlan
+-- munkapéldányban a helyőrző marad, ilyenkor "dev". Csak megjelenítésre szolgál,
+-- a protokollban nem utazik.
+do
+  local v = C_AddOns and C_AddOns.GetAddOnMetadata
+            and C_AddOns.GetAddOnMetadata(ADDON_NAME, "Version")
+  if type(v) == "string" and string.sub(v, 1, 1) == "v" then v = string.sub(v, 2) end
+  if type(v) ~= "string" or v == "" or string.find(v, "@", 1, true) then v = "dev" end
+  GC.VERSION = v
+end
 
 ------------------------------------------------------------------------
 -- Magyar szövegek
@@ -641,9 +651,10 @@ local function PlayerProfessions()
   if type(_G.GetProfessions) ~= "function" or type(_G.GetProfessionInfo) ~= "function" then
     return list
   end
-  local a, b, c, d, e = _G.GetProfessions()
-  local idxs = { a, b, c, d, e }
-  for i = 1, 5 do
+  -- Foreveren hét hely van (1-2 fő szakma, 3 First Aid, 4 Fishing, 5 Cooking, 6-7 ?):
+  -- mindet végignézzük, a skillLine úgyis kiszűri, amit nem követünk.
+  local idxs = { n = select("#", _G.GetProfessions()), _G.GetProfessions() }
+  for i = 1, idxs.n do
     if idxs[i] then
       local ok, name, _, _, _, _, _, skillLine = pcall(_G.GetProfessionInfo, idxs[i])
       local key = ok and skillLine and SKILLLINE_KEYS[skillLine]
@@ -1260,26 +1271,65 @@ end
 ------------------------------------------------------------------------
 -- Elfelejtett (eldobott) szakma kezelése – óvatosan!
 ------------------------------------------------------------------------
--- Zónaváltáskor / töltőképernyőnél a játék rövid ideig üres vagy hiányos
--- szakmalistát adhat. Ezért egy szakmát csak akkor tekintünk eldobottnak, ha:
---   * a lista NEM üres (van legalább egy ismert szakma),
---   * nem közvetlenül zónaváltás után vagyunk,
---   * a hiány két, egymástól legalább 8 mp-re lévő ellenőrzésnél is fennáll,
---   * és a régi szakmalista (GetSkillLineInfo) sem tartalmazza.
+-- Zónaváltáskor / töltőképernyőnél a játék (akár hosszabb ideig is) üres vagy
+-- hiányos szakmalistát adhat. Ezért egy szakmát csak akkor tekintünk
+-- eldobottnak, ha:
+--   * harcon kívül vagyunk, és nem közvetlenül zónaváltás után,
+--   * a GetProfessions lista NEM üres, és a szakma nincs benne,
+--   * a skill-listában (C_SkillInfo) sincs benne, skillLine azonosító szerint,
+--   * a hozzá mentett receptek közül a játékos egyet sem ismer
+--     (C_SpellBook.IsSpellKnown) – ez a skill-listáktól független jel, és
+--     zárt szakmaablaknál is megbízható; ha nem kérdezhető le, nem dobunk el,
+--   * és mindez két, egymástól legalább 8 mp-re lévő ellenőrzésnél is fennáll.
 -- Az eldobott szakma adatai nem vesznek el: egy tartalékba kerülnek, és ha
 -- a szakma mégis megvan, automatikusan visszaállnak (újraolvasás nélkül).
 
-local function InSkillLines(name)
-  if type(name) ~= "string" or type(_G.GetNumSkillLines) ~= "function"
-     or type(_G.GetSkillLineInfo) ~= "function" then
+local KEY_LINES = {}   -- szakmakulcs -> skillLine
+for line, key in pairs(SKILLLINE_KEYS) do KEY_LINES[key] = line end
+
+-- Szerepel-e a szakma a skill-listában. Foreveren C_SkillInfo van (táblát ad,
+-- skillID-vel); a globális GetNumSkillLines / GetSkillLineInfo csak tartalék.
+local function InSkillLines(key)
+  local line, name = KEY_LINES[key], GC.ProfName(key)
+  local S = C_SkillInfo
+  if S and S.GetNumSkillLines and S.GetSkillLineInfo then
+    local n = Try(S.GetNumSkillLines)
+    if type(n) ~= "number" then return false end
+    for i = 1, n do
+      local info = Try(S.GetSkillLineInfo, i)
+      if type(info) == "table" and ((line and info.skillID == line) or info.name == name) then
+        return true
+      end
+    end
     return false
   end
-  local ok, n = pcall(_G.GetNumSkillLines)
-  if not ok or type(n) ~= "number" then return false end
-  for i = 1, n do
-    local ok2, sname = pcall(_G.GetSkillLineInfo, i)
-    if ok2 and sname == name then return true end
+  if type(_G.GetNumSkillLines) ~= "function" or type(_G.GetSkillLineInfo) ~= "function" then
+    return false
   end
+  local n = Try(_G.GetNumSkillLines)
+  if type(n) ~= "number" then return false end
+  for i = 1, n do
+    if Try(_G.GetSkillLineInfo, i) == name then return true end
+  end
+  return false
+end
+
+-- Ismeri-e a játékos a szakmához mentett receptek közül legalább egyet.
+-- true / false, vagy nil, ha a recept-ismeret nem kérdezhető le.
+local function KnowsAnyRecipe(rec)
+  local known = C_SpellBook and C_SpellBook.IsSpellKnown
+  if type(known) ~= "function" or type(rec) ~= "table" or type(rec.recipes) ~= "table" then
+    return nil
+  end
+  local asked = 0
+  for id in pairs(rec.recipes) do
+    local ok, r = pcall(known, id)
+    if ok then
+      asked = asked + 1
+      if r then return true end
+    end
+  end
+  if asked == 0 then return nil end
   return false
 end
 
@@ -1320,8 +1370,8 @@ function GC.PruneOwnProfessions()
 
   local now = GetTime()
   local dropped = {}
-  for key in pairs(GC.mine.profs) do
-    if have[key] or InSkillLines(GC.ProfName(key)) then
+  for key, rec in pairs(GC.mine.profs) do
+    if have[key] or InSkillLines(key) or KnowsAnyRecipe(rec) ~= false then
       GC.dropSuspect[key] = nil
     else
       local first = GC.dropSuspect[key]

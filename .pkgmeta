@@ -1,1 +1,4 @@
 package-as: GuildCraft
+
+ignore:
+  - release.config.js
