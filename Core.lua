@@ -132,6 +132,8 @@ L.CAT_TOGGLE_TIP   = "Kattints a kategória összecsukásához / kinyitásához.
 L.DEBUG_CATS       = "Kategóriák (saját receptek): %s"
 
 L.SCAN_OK          = "Szakma beolvasva: %s (%d recept, képzettség: %d/%d)."
+L.AUTOSCAN_NEW     = "Automatikus beolvasás: %s – %d új recept (összesen %d)."
+L.AUTOSCAN_NONE    = "Automatikus beolvasás: nincs új recept."
 L.NEW_RECIPE       = "Új recept megtanulva és elmentve: %s – %s"
 L.ERR_API          = "A szakma-API (C_TradeSkillUI) nem érhető el ezen a klienseren, a beolvasás nem működik."
 L.OPEN_PROF_FIRST  = "Előbb nyisd meg a szakmaablakodat (pl. Alkímia), utána használd ezt a parancsot."
@@ -266,6 +268,11 @@ function GC.NotifyDataChanged()
   GC.dataVersion = GC.dataVersion + 1
   GC.Debounce("ui", 0.25, function()
     if GC.UI and GC.UI.Refresh then GC.UI.Refresh() end
+  end)
+  -- Új adat (saját vagy a guildtől) új recept-ID-ket hozhat: ablak nélküli
+  -- beolvasás. Ha az sem talál újat, nem jelez változást, így nem ismétlődik.
+  GC.Debounce("autoscan", 10, function()
+    if GC.AutoScan then GC.AutoScan() end
   end)
 end
 
@@ -656,9 +663,12 @@ local function PlayerProfessions()
   local idxs = { n = select("#", _G.GetProfessions()), _G.GetProfessions() }
   for i = 1, idxs.n do
     if idxs[i] then
-      local ok, name, _, _, _, _, _, skillLine = pcall(_G.GetProfessionInfo, idxs[i])
+      local ok, name, _, skill, max, _, _, skillLine = pcall(_G.GetProfessionInfo, idxs[i])
       local key = ok and skillLine and SKILLLINE_KEYS[skillLine]
-      if key then list[#list + 1] = { line = skillLine, key = key, name = name } end
+      if key then
+        list[#list + 1] = { line = skillLine, key = key, name = name,
+                            skill = tonumber(skill) or 0, max = tonumber(max) or 0 }
+      end
     end
   end
   return list
@@ -842,11 +852,16 @@ local function ResolveRecipeProfession(recipeID)
   local T = C_TradeSkillUI
   if not T then return nil end
 
-  local line = Try(T.GetTradeSkillLineForRecipe, recipeID)
+  -- Foreveren a recept a szakma al-skill-line-ján van; a 3. érték a szülő (a szakma)
+  local line, parent
+  if type(T.GetTradeSkillLineForRecipe) == "function" then
+    local ok, l, _, p = pcall(T.GetTradeSkillLineForRecipe, recipeID)
+    if ok then line, parent = l, p end
+  end
   if line then
     local info = Try(T.GetProfessionInfoBySkillLineID, line)
     local key, raw = GC.KeyFromInfo(info)
-    if not key and SKILLLINE_KEYS[line] then key = SKILLLINE_KEYS[line] end
+    if not key then key = SKILLLINE_KEYS[line] or (parent and SKILLLINE_KEYS[parent]) end
     if key then
       return key, raw, info and info.skillLevel, info and info.maxSkillLevel
     end
@@ -906,6 +921,143 @@ end
 
 GC:On("NEW_RECIPE_LEARNED", function(recipeID)
   GC.OnNewRecipe(recipeID)
+end)
+
+------------------------------------------------------------------------
+-- Beolvasás szakmaablak nélkül
+------------------------------------------------------------------------
+-- Zárt szakmaablaknál a receptlista (GetAllRecipeIDs) üres, a
+-- GetRecipeInfo(...).learned mindig hamis, de a C_SpellBook.IsSpellKnown
+-- (receptID) megbízhatóan megmondja, ismeri-e a játékos a receptet, a
+-- GetTradeSkillLineForRecipe pedig (skillLine, név, szülőSkillLine) bármely
+-- spellre ad skill-line-t. Foreveren a receptek a szakma egy al-skill-line-ján
+-- vannak (pl. 2937, szülő 171 = Alchemy); a class-spelleknek és magának a
+-- szakma-spellnek nincs szülője. Recept tehát: ismert spell, amelynek a szülője
+-- egy követett szakma.
+--
+-- Források: (1) a SCAN_RANGES spell-ID-tartományok bejárása, munkamenetenként
+-- egyszer (kb. 60 ms); (2) az összes mentett guild-adat és a saját karakterek
+-- receptjei, a tartományon kívüli ID-khez (olcsó, minden adatváltozás után).
+-- Csak hozzáad, soha nem töröl: a "nem ismert" válasz töltés közben nem
+-- bizonyíték; a teljes, törlő beolvasás a szakmaablakból megy.
+
+-- A klasszikus receptek 100 000 alatt, a Forever saját receptjei 1 000 000 fölött
+local SCAN_RANGES = { { 1, 100000 }, { 1000000, 1400000 } }
+
+-- keys: { [szakmaKulcs] = bármi } -> { [szakmaKulcs] = { [recipeID] = true } } | nil
+local function RangeKnown(keys)
+  local isKnown = C_SpellBook and C_SpellBook.IsSpellKnown
+  local lineOf = C_TradeSkillUI and C_TradeSkillUI.GetTradeSkillLineForRecipe
+  if type(isKnown) ~= "function" or type(lineOf) ~= "function" then return nil end
+  local out = {}
+  for key in pairs(keys) do out[key] = {} end
+  local ok = pcall(function()
+    for _, r in ipairs(SCAN_RANGES) do
+      for id = r[1], r[2] do
+        if isKnown(id) then
+          local _, _, parent = lineOf(id)
+          local key = parent and SKILLLINE_KEYS[parent]
+          if key and out[key] then out[key][id] = true end
+        end
+      end
+    end
+  end)
+  if not ok then return nil end
+  return out
+end
+
+local function AddIds(set, recipes)
+  if type(recipes) ~= "table" then return end
+  for id in pairs(recipes) do
+    if type(id) == "number" then set[id] = true end
+  end
+end
+
+-- keys: { [szakmaKulcs] = bármi } -> { [szakmaKulcs] = { [recipeID] = true } }
+local function CandidateIds(keys)
+  local out = {}
+  for key in pairs(keys) do out[key] = {} end
+  local function scan(m)
+    if type(m) ~= "table" then return end
+    for key, set in pairs(out) do
+      local p = type(m.profs) == "table" and m.profs[key]
+      if type(p) == "table" then AddIds(set, p.recipes) end
+      local d = type(m.dropped) == "table" and m.dropped[key]
+      if type(d) == "table" then AddIds(set, d.recipes) end
+    end
+  end
+  for _, g in pairs(GC.db.guilds) do
+    if type(g) == "table" and type(g.members) == "table" then
+      for _, m in pairs(g.members) do scan(m) end
+    end
+  end
+  for _, m in pairs(GC.db.chars) do scan(m) end
+  return out
+end
+
+GC.rangeScanned = false
+
+-- full: a tartomány-bejárás akkor is fut, ha ebben a munkamenetben már volt.
+-- Visszatérés: az újonnan talált receptek száma (nil, ha nem futott)
+function GC.AutoScan(full)
+  local isKnown = C_SpellBook and C_SpellBook.IsSpellKnown
+  if type(isKnown) ~= "function" or not GC.db or not GC.me then return nil end
+  GC.EnsureMine()
+  local me = GC.mine
+  if not me then return nil end
+
+  local have = {}
+  for _, p in ipairs(PlayerProfessions()) do have[p.key] = p end
+  if next(have) == nil then return nil end
+
+  local ranged
+  if full or not GC.rangeScanned then
+    ranged = RangeKnown(have)
+    if ranged then GC.rangeScanned = true end
+  end
+  local cand = CandidateIds(have)
+
+  local total, recipesChanged, changed = 0, false, false
+  for key, p in pairs(have) do
+    local rec = me.profs[key]
+    local found, seen = {}, {}
+    for id in pairs(ranged and ranged[key] or {}) do
+      if not (rec and rec.recipes[id]) then
+        found[#found + 1] = id
+        seen[id] = true
+      end
+    end
+    for id in pairs(cand[key]) do
+      if not (rec and rec.recipes[id]) and not seen[id] then
+        local ok, r = pcall(isKnown, id)
+        if ok and r then found[#found + 1] = id end
+      end
+    end
+    if #found > 0 then
+      if not rec then
+        rec = { name = p.name, skill = 0, max = 0, recipes = {} }
+        me.profs[key] = rec
+      end
+      for _, id in ipairs(found) do rec.recipes[id] = true end
+      GC.Recompute(rec)
+      total, recipesChanged = total + #found, true
+      GC.Print(string.format(L.AUTOSCAN_NEW, GC.ProfName(key, rec), #found, rec.count))
+    end
+    -- A képzettség csak helyben frissül: a következő összegzés viszi tovább
+    if rec then
+      if p.skill > 0 and rec.skill ~= p.skill then rec.skill, changed = p.skill, true end
+      if p.max > 0 and rec.max ~= p.max then rec.max, changed = p.max, true end
+    end
+  end
+
+  if recipesChanged and GC.Comm then GC.Comm.BroadcastSummary() end
+  if recipesChanged or changed then GC.NotifyDataChanged() end
+  return total
+end
+
+-- Belépés után rögtön, a guild-szinkronra nem várva
+GC:On("PLAYER_LOGIN", function()
+  C_Timer.After(2, function() GC.AutoScan() end)
 end)
 
 ------------------------------------------------------------------------

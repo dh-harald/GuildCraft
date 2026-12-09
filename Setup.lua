@@ -38,9 +38,9 @@ L.SETUP_B1 = "Ez az addon megmutatja, hogy a Guild tagjai közül ki tud craftol
   .. "Minden Guild adata külön tárolódik, így a több szerveren / Guildben használt karaktereid nem keverednek."
 
 L.SETUP_T2 = "Szakmáid beolvasása"
-L.SETUP_B2 = "Kattints az alábbi Beolvasás gombra: egyszerre egy szakmát nyit meg, beolvassa, majd bezárja. "
-  .. "Ismételd, amíg minden szakmád mellett az áll, hogy Beolvasva. "
-  .. "(A játék nem engedi, hogy az addon magától nyissa meg a szakmaablakot, ezért kell rákattintani.)"
+L.SETUP_B2 = "Az addon a szakmáidat és a receptjeidet magától beolvassa, a szakmaablak megnyitása nélkül. "
+  .. "Ha egy szakma mellett mégis az áll, hogy Még nincs beolvasva, kattints a Beolvasás gombra "
+  .. "(szakmánként egy kattintás: megnyitja, beolvassa, bezárja)."
 L.SETUP_SCAN_BTN   = "Beolvasás"
 L.SETUP_ROW_DONE   = "Beolvasva (%d recept)"
 L.SETUP_ROW_TODO   = "Még nincs beolvasva"
@@ -61,7 +61,8 @@ L.SETUP_T4 = "Kész! Így használd"
 L.SETUP_B4 = "  - Bal kattintás a minitérkép ikonon: megnyílik az ablak. Válassz szakmát, majd egy online craftolót, "
   .. "és kattints a receptre: a chat megnyílik a kész whisperrel.\n\n"
   .. "  - Jobb kattintás az ikonon: a szakmáid újraolvasása (kattintásonként egy szakma).\n\n"
-  .. "  - Új recept megtanulásakor az addon magától elmenti és megosztja a Guilddel.\n\n"
+  .. "  - Belépéskor az addon magától beolvassa a szakmáidat, új recept megtanulásakor pedig elmenti "
+  .. "és megosztja a Guilddel.\n\n"
   .. "  - Harc kezdetén az ablak magától bezárul.\n\n"
   .. "  - Parancsok: /gc (ablak), /gc szinkron, /gc telepítő (ez a varázsló újra), /gc segítség."
 
@@ -139,7 +140,10 @@ function Setup.Render()
   Setup.back:SetShown(step > 1)
   Setup.next.label:SetText(step == TOTAL and L.SETUP_FINISH or L.SETUP_NEXT)
 
-  if step == 3 then
+  if step == 2 then
+    -- Ablak nélküli beolvasás (ha a belépéskori már lefutott, csak a pótlás)
+    if GC.AutoScan then GC.AutoScan() end
+  elseif step == 3 then
     if IsInGuild() then
       Setup.action.label:SetText(L.SETUP_SYNC_BTN)
       Setup.action:Show()

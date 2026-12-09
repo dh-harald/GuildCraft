@@ -1627,7 +1627,12 @@ SlashCmdList["GUILDCRAFT"] = function(msg)
     if GC.tsOpen then
       GC.ScanProfession(true)
     else
-      GC.Print(L.SCAN_USE_BUTTON)
+      local n = GC.AutoScan(true)
+      if n == nil then
+        GC.Print(L.SCAN_USE_BUTTON)
+      elseif n == 0 then
+        GC.Print(L.AUTOSCAN_NONE)
+      end
     end
   elseif cmd == "telepítő" or cmd == "telepito" or cmd == "setup" then
     GC.Setup.Show()
