@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: |cffff7a1aGuildCraft|r
+## Notes: Guild craftolók keresője – szakmák és receptek automatikus szinkronizálása a Guild tagjai között.
+## Version: 1.2.2
+## SavedVariables: GuildCraftDB
+## IconTexture: Interface\Icons\INV_Misc_Gear_01
+
+Core.lua
+Comm.lua
+UI.lua
+Setup.lua
