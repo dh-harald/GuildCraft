@@ -289,6 +289,7 @@ local function InitDB()
   db.selfNames = db.selfNames or {} -- [GUID] = a névsorban használt saját név
   db.links   = db.links   or {}   -- [recipeID] = item link (saját beolvasásból)
   db.cats    = db.cats    or {}   -- [recipeID] = játékbeli kategória neve (beolvasásból / szinkronból)
+  db.notRecipe = db.notRecipe or {} -- [spellID] = true: szakma-képesség (pl. Disenchant), nem recept
   db.minimap = db.minimap or { angle = 215, hide = false }
   db.ui      = db.ui      or {}
   GC.db = db
@@ -611,6 +612,28 @@ function GC.ScanProfession(manual)
   if not me then return false end
 
   local old = me.profs[key]
+
+  -- Szakma-képesség (pl. Disenchant, 13262): a játékos ismeri, a szakma receptjeivel azonos
+  -- al-skill-line-on van, és zárt ablaknál a GetRecipeInfo is teljes rekordot ad rá, ezért az ablak
+  -- nélküli beolvasás receptnek venné. Az ablak viszont nem tanult receptként listázza. Ami az ablakban
+  -- nem tanult (vagy hiányzik belőle, de a régi listában szerepelt), mégis ismert spell, az képesség:
+  -- megjelöljük, és az ablak nélküli beolvasás kihagyja. Ha egyszer tanultként jön, a jelölés törlődik.
+  local isKnown = C_SpellBook and C_SpellBook.IsSpellKnown
+  local nr = GC.db.notRecipe
+  if type(isKnown) == "function" then
+    local function mark(id)
+      if type(id) == "number" and not known[id] then
+        local ok, r = pcall(isKnown, id)
+        if ok and r then nr[id] = true end
+      end
+    end
+    for i = 1, #ids do mark(ids[i]) end
+    if old and type(old.recipes) == "table" then
+      for id in pairs(old.recipes) do mark(id) end
+    end
+  end
+  for id in pairs(known) do nr[id] = nil end
+
   local new = { name = raw, skill = skill, max = max, recipes = known }
   GC.Recompute(new)
 
@@ -938,8 +961,10 @@ end)
 -- Források: (1) a SCAN_RANGES spell-ID-tartományok bejárása, munkamenetenként
 -- egyszer (kb. 60 ms); (2) az összes mentett guild-adat és a saját karakterek
 -- receptjei, a tartományon kívüli ID-khez (olcsó, minden adatváltozás után).
--- Csak hozzáad, soha nem töröl: a "nem ismert" válasz töltés közben nem
--- bizonyíték; a teljes, törlő beolvasás a szakmaablakból megy.
+-- A szakma-képességek (pl. Disenchant) ugyanígy átmennek ezen a szabályon; ezeket
+-- a szakmaablakos beolvasás jelöli meg (db.notRecipe), itt kimaradnak.
+-- Csak hozzáad, és csak a megjelölt képességet veszi ki: a "nem ismert" válasz
+-- töltés közben nem bizonyíték; a teljes, törlő beolvasás a szakmaablakból megy.
 
 -- A klasszikus receptek 100 000 alatt, a Forever saját receptjei 1 000 000 fölött
 local SCAN_RANGES = { { 1, 100000 }, { 1000000, 1400000 } }
@@ -1017,21 +1042,33 @@ function GC.AutoScan(full)
   end
   local cand = CandidateIds(have)
 
+  local nr = GC.db.notRecipe
   local total, recipesChanged, changed = 0, false, false
   for key, p in pairs(have) do
     local rec = me.profs[key]
+    -- Korábban receptnek vett, azóta képességként megjelölt ID-k kivétele
+    local purged = false
+    if rec and type(rec.recipes) == "table" then
+      for id in pairs(rec.recipes) do
+        if nr[id] then rec.recipes[id], purged = nil, true end
+      end
+    end
     local found, seen = {}, {}
     for id in pairs(ranged and ranged[key] or {}) do
-      if not (rec and rec.recipes[id]) then
+      if not (rec and rec.recipes[id]) and not nr[id] then
         found[#found + 1] = id
         seen[id] = true
       end
     end
     for id in pairs(cand[key]) do
-      if not (rec and rec.recipes[id]) and not seen[id] then
+      if not (rec and rec.recipes[id]) and not seen[id] and not nr[id] then
         local ok, r = pcall(isKnown, id)
         if ok and r then found[#found + 1] = id end
       end
+    end
+    if purged and #found == 0 then
+      GC.Recompute(rec)
+      recipesChanged = true
     end
     if #found > 0 then
       if not rec then
