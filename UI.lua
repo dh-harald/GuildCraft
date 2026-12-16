@@ -4,7 +4,8 @@
 
   Nézetek:
     * Főképernyő: nagy, Google-szerű keresőmező + szakmacsempék (ikonok)
-    * Szakma nézet: az adott szakma ONLINE craftolói csempékben (szinttel)
+    * Szakma nézet: az adott szakma craftolói csempékben (szinttel); az
+      offline-ok az offline-kapcsolótól függően, szürkén, whisper nélkül
     * Játékos nézet: egy craftoló receptjei kategóriák szerint, kereséssel
     * Lista nézet (kereséskor): bal oldalon a receptek, jobb oldalon az adott recept
       craftolói (online = zöld, kattintható; offline = szürke, nem kattintható)
@@ -33,6 +34,7 @@ local C = {
   online     = { 0.075, 0.170, 0.115, 0.95 },
   onlineHov  = { 0.100, 0.230, 0.150, 1.00 },
   offline    = { 0.080, 0.085, 0.100, 0.70 },
+  offlineHov = { 0.125, 0.130, 0.155, 0.90 },
   none       = { 0, 0, 0, 0 },
   btn        = { 0.150, 0.165, 0.205, 1 },
   btnHover   = { 0.210, 0.230, 0.285, 1 },
@@ -623,16 +625,32 @@ local function CreateTileRow(parent)
   return row
 end
 
+-- Az offline crafter csempéje szürke, de kattintható: a receptjei megnézhetők,
+-- whisper-lehetőség a játékos nézetben sem jelenik meg neki.
 local function FillCrafterTile(t, c)
   t.crafter = c
   t:Show()
 
   local label = c.name
   if c.isSelf then label = label .. L.YOU end
-  if c.status == 1 then label = label .. L.AFK
-  elseif c.status == 2 then label = label .. L.DND end
+  if c.online then
+    if c.status == 1 then label = label .. L.AFK
+    elseif c.status == 2 then label = label .. L.DND end
+  end
   t.name:SetText(label)
-  t.name:SetTextColor(ClassColor(c.class))
+  if c.online then
+    t.name:SetTextColor(ClassColor(c.class))
+    SetColor(t.level, C.text)
+    t.dot:SetColorTexture(C.green[1], C.green[2], C.green[3], 1)
+    t.barFill:SetColorTexture(C.green[1], C.green[2], C.green[3], 1)
+    t.baseC, t.hoverC = C.online, C.onlineHov
+  else
+    t.name:SetTextColor(0.5, 0.5, 0.54, 1)
+    SetColor(t.level, C.gray)
+    t.dot:SetColorTexture(0.30, 0.32, 0.36, 1)
+    t.barFill:SetColorTexture(0.30, 0.32, 0.36, 1)
+    t.baseC, t.hoverC = C.offline, C.offlineHov
+  end
 
   local frac = 0
   if (c.max or 0) > 0 then
@@ -647,7 +665,7 @@ local function FillCrafterTile(t, c)
   else
     t.barFill:Hide()
   end
-  t.rec:SetText(string.format(L.TILE_RECIPES, c.count or 0))
+  t.rec:SetText(string.format(c.online and L.TILE_RECIPES or L.TILE_RECIPES_OFF, c.count or 0))
 
   t.hp, t.ht = 0, 0
   t:SetScript("OnUpdate", nil)
@@ -919,9 +937,9 @@ function UI.UpdateView()
     UI.logo:Hide(); UI.logoSub:Hide()
   end
 
-  -- Az offline-kapcsoló csak a receptkereső listában számít
+  -- Az offline-kapcsoló a játékos nézetben nem számít (egyetlen játékos)
   if UI.hideBtn then
-    local active = (mode == "search" or mode == "home")
+    local active = (mode ~= "player")
     UI.hideBtn:SetAlpha(active and 1 or 0.35)
     UI.hideBtn:EnableMouse(active)
   end
@@ -1015,18 +1033,24 @@ function UI.RefreshRight(reset)
 end
 
 function UI.RefreshHome()
+  local hide = GC.db.ui.hideOffline
   for key, tile in pairs(UI.tiles) do
-    local nR, _, nO = GC.ProfStats(key)
-    tile.sub:SetText(string.format(L.TILE_SUB, nR, nO))
+    local nR, _, nO = GC.ProfStats(key, hide)
+    tile.sub:SetText(string.format(hide and L.TILE_SUB_ONLINE or L.TILE_SUB, nR, nO))
   end
 end
 
 function UI.RefreshCrafters()
   local key = UI.profKey
-  local list, offline = GC.ProfCrafters(key)
+  local showOff = not GC.db.ui.hideOffline
+  local list, offline = GC.ProfCrafters(key, showOff)
 
   UI.crIcon:SetTexture(PROF_ICONS[key])
-  UI.crHead:SetText(string.format(L.CRAFTERS_HEAD, GC.ProfName(key), #list))
+  if showOff then
+    UI.crHead:SetText(string.format(L.CRAFTERS_HEAD_ALL, GC.ProfName(key), #list - offline, offline))
+  else
+    UI.crHead:SetText(string.format(L.CRAFTERS_HEAD, GC.ProfName(key), #list))
+  end
 
   local rows = {}
   for i = 1, #list, TILES_PER_ROW do
@@ -1038,14 +1062,14 @@ function UI.RefreshCrafters()
   UI.resetScroll = false
 
   if #list == 0 then
-    local msg = L.CRAFTERS_NONE
+    local msg = showOff and L.CRAFTERS_NONE_ALL or L.CRAFTERS_NONE
     if offline > 0 then msg = msg .. "  " .. string.format(L.CRAFTERS_OFFLINE, offline) end
     UI.crEmpty:SetText(msg)
     UI.crEmpty:Show()
     UI.crHint:SetText("")
   else
     UI.crEmpty:Hide()
-    UI.crHint:SetText(L.CRAFTERS_HINT)
+    UI.crHint:SetText(offline > 0 and showOff and L.CRAFTERS_HINT_OFF or L.CRAFTERS_HINT)
   end
 end
 

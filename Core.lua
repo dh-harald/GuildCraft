@@ -78,6 +78,7 @@ L.SEARCH_HINT_HOME = "Keresés receptek között…"
 L.SEARCH_HINT_PROF = "Keresés: %s receptek között…"
 L.BACK             = "< Vissza"
 L.TILE_SUB         = "%d recept  ·  %d online"
+L.TILE_SUB_ONLINE  = "%d elérhető recept  ·  %d online"
 L.LIST_HEADER      = "%s  ·  %d recept"
 L.ALL_PROFS        = "Összes szakma"
 L.RIGHT_SUB        = "%s  ·  %d crafter  ·  %d online"
@@ -117,9 +118,13 @@ L.CRAFTERS_HEAD    = "%s  ·  %d online crafter"
 L.CRAFTERS_HINT    = "Kattints egy crafterre a receptjeihez. Receptre keresni a fenti mezővel lehet."
 L.CRAFTERS_NONE    = "Jelenleg nincs online crafter ehhez a szakmához."
 L.CRAFTERS_OFFLINE = "(%d crafter jelenleg offline)"
+L.CRAFTERS_HEAD_ALL = "%s  ·  %d online, %d offline crafter"
+L.CRAFTERS_NONE_ALL = "Ehhez a szakmához még nincs crafter az adatbázisban."
+L.CRAFTERS_HINT_OFF = "Kattints egy crafterre a receptjeihez. Offline crafternek nem tudsz whispert küldeni."
 L.TILE_LEVEL       = "Szint: %d/%d"
 L.TILE_LEVEL_UNK   = "Szint: ismeretlen"
 L.TILE_RECIPES     = "%d recept"
+L.TILE_RECIPES_OFF = "%d recept  ·  offline"
 L.SEARCH_HINT_PLAYER = "Keresés %s receptjei között…"
 L.PLAYER_SUB       = "%s  ·  Szint: %d/%d  ·  %d recept"
 L.PLAYER_SUB_FILT  = "%s  ·  Szint: %d/%d  ·  %d / %d recept"
@@ -1298,8 +1303,10 @@ local function IsOnline(name)
   return (r and r.online) and true or false
 end
 
--- Szakma-csempék adatai: receptek száma, craftolók száma, online craftolók
-function GC.ProfStats(key)
+-- Szakma-csempék adatai: receptek száma, craftolók száma, online craftolók.
+-- hideOffline mellett csak azok a receptek számítanak, amelyeknek van online
+-- craftolója (ugyanaz a szabály, mint a FilterRecipes-ben).
+function GC.ProfStats(key, hideOffline)
   local bucket = GC.GetIndex().byProf[key]
   if not bucket then return 0, 0, 0 end
   local nC, nO = 0, 0
@@ -1307,7 +1314,16 @@ function GC.ProfStats(key)
     nC = nC + 1
     if IsOnline(name) then nO = nO + 1 end
   end
-  return #bucket.list, nC, nO
+  local nR = #bucket.list
+  if hideOffline then
+    nR = 0
+    for _, e in ipairs(bucket.list) do
+      for _, c in ipairs(e.crafters) do
+        if IsOnline(c.name) then nR = nR + 1 break end
+      end
+    end
+  end
+  return nR, nC, nO
 end
 
 -- Az egész Guild: craftolók és online craftolók száma
@@ -1380,30 +1396,33 @@ function GC.EntryCrafters(e)
 end
 
 
--- Egy szakma ONLINE craftolói (csempékhez): magas szint elöl, majd név szerint.
--- Offline tagok nem szerepelnek; a számuk külön visszaadva.
-function GC.ProfCrafters(key)
+-- Egy szakma craftolói (csempékhez): online elöl, azon belül magas szint elöl,
+-- majd név szerint. withOffline nélkül az offline tagok kimaradnak; a számuk
+-- mindig külön visszaadva.
+function GC.ProfCrafters(key, withOffline)
   local out, offline = {}, 0
   if GC.members then
     for name, m in pairs(GC.members) do
       local rec = m.profs[key]
       if rec and (rec.count or 0) > 0 then
-        if IsOnline(name) then
+        local online = IsOnline(name)
+        if not online then offline = offline + 1 end
+        if online or withOffline then
           local r = GC.roster[name]
           out[#out + 1] = {
             name = name, skill = rec.skill or 0, max = rec.max or 0,
             count = rec.count or 0,
             class = (r and r.class) or m.class,
-            status = r and r.status,
+            status = online and r and r.status or nil,
+            online = online,
             isSelf = (name == GC.me),
           }
-        else
-          offline = offline + 1
         end
       end
     end
   end
   table.sort(out, function(a, b)
+    if a.online ~= b.online then return a.online end
     if a.skill ~= b.skill then return a.skill > b.skill end
     return a.name < b.name
   end)
