@@ -118,13 +118,28 @@ L.CRAFTERS_HEAD    = "%s  ·  %d online crafter"
 L.CRAFTERS_HINT    = "Kattints egy crafterre a receptjeihez. Receptre keresni a fenti mezővel lehet."
 L.CRAFTERS_NONE    = "Jelenleg nincs online crafter ehhez a szakmához."
 L.CRAFTERS_OFFLINE = "(%d crafter jelenleg offline)"
-L.CRAFTERS_HEAD_ALL = "%s  ·  %d online, %d offline crafter"
+L.CRAFTERS_HEAD_OWN = "  ·  %d saját karakter"
+L.CRAFTERS_HEAD_OFF = "  ·  %d offline"
 L.CRAFTERS_NONE_ALL = "Ehhez a szakmához még nincs crafter az adatbázisban."
 L.CRAFTERS_HINT_OFF = "Kattints egy crafterre a receptjeihez. Offline crafternek nem tudsz whispert küldeni."
 L.TILE_LEVEL       = "Szint: %d/%d"
 L.TILE_LEVEL_UNK   = "Szint: ismeretlen"
 L.TILE_RECIPES     = "%d recept"
 L.TILE_RECIPES_OFF = "%d recept  ·  offline"
+L.TILE_RECIPES_OWN = "%d recept  ·  saját"
+L.STATE_OWN        = "Saját"
+L.OWN_HAVE         = "Megvan"
+L.PLAYER_OWN       = "Saját karakter"
+L.OWN_UNNAMED      = "Saját karakter (%s)"
+L.OWN_UNNAMED_N    = "Saját karakter (%s %d)"
+L.WHISPER_OWN      = "%s a saját karaktered, neki nem küldhetsz whispert."
+L.FORGET_LIST      = "Saját karaktereid (törlés: /gc felejt <név>):"
+L.FORGET_CURRENT   = " (ez a karakter)"
+L.FORGET_NONE      = "Nincs ilyen nevű saját karaktered: %s"
+L.FORGET_AMBIG     = "Több saját karakteredre is illik: %s – írd be a teljes nevet."
+L.FORGET_SELF      = "Az épp használt karakteredet nem törölheted."
+L.FORGET_DONE      = "%s törölve a saját karaktereid közül."
+L.FORGET_GUILD     = "A Guild adatai között tagként továbbra is szerepel."
 L.SEARCH_HINT_PLAYER = "Keresés %s receptjei között…"
 L.PLAYER_SUB       = "%s  ·  Szint: %d/%d  ·  %d recept"
 L.PLAYER_SUB_FILT  = "%s  ·  Szint: %d/%d  ·  %d / %d recept"
@@ -163,6 +178,7 @@ L.HELP = {
   "/gc telepítő – az első indítási telepítő újra",
   "/gc minimap – minitérkép gomb elrejtése / megjelenítése",
   "/gc takarít – kilépett tagok adatainak törlése",
+  "/gc felejt <név> – egy (pl. törölt) saját karakter törlése; név nélkül a lista",
   "/gc töröl igen – minden mentett adat törlése",
   "/gc debug – állapotjelentés hibakereséshez",
   "/gc segítség – ez a lista",
@@ -292,6 +308,7 @@ local function InitDB()
   -- (db.members: régi, guild nélküli formátum – első betöltéskor átköltöztetjük)
   db.names   = db.names   or {}   -- [recipeID] = név (saját beolvasásból)
   db.selfNames = db.selfNames or {} -- [GUID] = a névsorban használt saját név
+  db.charNames = db.charNames or {} -- [GUID] = saját karakter teljes neve (belépéskor, guildtől függetlenül)
   db.links   = db.links   or {}   -- [recipeID] = item link (saját beolvasásból)
   db.cats    = db.cats    or {}   -- [recipeID] = játékbeli kategória neve (beolvasásból / szinkronból)
   db.notRecipe = db.notRecipe or {} -- [spellID] = true: szakma-képesség (pl. Disenchant), nem recept
@@ -1218,6 +1235,12 @@ GC:On("PLAYER_LOGIN", function()
   -- újratöltés után is ugyanahhoz a bejegyzéshez tartoznak.
   GC.guid = UnitGUID and UnitGUID("player")
   GC.me = (GC.guid and GC.db.selfNames[GC.guid]) or ShortName(UnitName("player"))
+  -- A saját karakterek a keresőben guild nélkül is név szerint látszanak: a
+  -- teljes nevet (Foreveren "Keresztnév Vezetéknév") a UnitName nem adja.
+  local full = Try(GetUnitName, "player", true)
+  if GC.guid and type(full) == "string" and full ~= "" then
+    GC.db.charNames[GC.guid] = full
+  end
   GC.EnsureMine()
   GC.PurgeUnknown()
   GC.ResolveGuild()
@@ -1238,8 +1261,130 @@ local function Norm(text)
   return string.lower(strtrim(text or ""))
 end
 
--- Receptindex: szakmánként minden recept, és hogy melyik tag tudja
--- (csak az aktuális Guild adataiból). Az adatváltozásig gyorsítótárazva.
+local function IsOnline(name)
+  if name == GC.me then return true end   -- guild nélkül nincs névsor
+  local r = GC.roster[name]
+  return (r and r.online) and true or false
+end
+GC.IsOnline = IsOnline
+
+local function ClassLabel(class)
+  local t = _G.LOCALIZED_CLASS_NAMES_MALE
+  if t and t[class] then return t[class] end
+  if type(class) ~= "string" or class == "" then return "?" end
+  return string.upper(string.sub(class, 1, 1)) .. string.lower(string.sub(class, 2))
+end
+
+-- Saját karakterek (db.chars, GUID szerint, guildtől függetlenül), névvel.
+-- A név: az épp használt karakternél GC.me; különben a névsorban látott alak
+-- (selfNames), ennek híján a belépéskor mentett teljes név (charNames). Amelyik
+-- karakterbe ez a verzió még nem lépett be, annak nincs neve: helyőrzőt kap
+-- (osztállyal, több azonos osztályúnál sorszámmal, GUID-sorrendben).
+-- Visszatérés: { {guid=, name=, member=, current=, unnamed=} }, név szerint.
+function GC.OwnChars()
+  local out, nameless, perClass = {}, {}, {}
+  for guid, m in pairs(GC.db.chars) do
+    local name
+    if guid == GC.guid then
+      name = GC.me
+    elseif type(guid) == "string" and string.find(guid, "^Player%-") then
+      name = GC.db.selfNames[guid] or GC.db.charNames[guid]
+    else
+      name = guid   -- GUID nélkül mentett régi bejegyzés: a kulcs maga a név
+    end
+    local c = { guid = guid, member = m, name = name, current = (guid == GC.guid) }
+    out[#out + 1] = c
+    if not name then
+      nameless[#nameless + 1] = c
+      local cls = m.class or "?"
+      perClass[cls] = (perClass[cls] or 0) + 1
+    end
+  end
+  table.sort(nameless, function(a, b) return a.guid < b.guid end)
+  local seen = {}
+  for _, c in ipairs(nameless) do
+    local cls = c.member.class or "?"
+    c.unnamed = true
+    if perClass[cls] > 1 then
+      seen[cls] = (seen[cls] or 0) + 1
+      c.name = string.format(L.OWN_UNNAMED_N, ClassLabel(cls), seen[cls])
+    else
+      c.name = string.format(L.OWN_UNNAMED, ClassLabel(cls))
+    end
+  end
+  table.sort(out, function(a, b) return a.name < b.name end)
+  return out
+end
+
+-- /gc felejt: egy saját karakter törlése (pl. törölt karakteré, ami különben
+-- örökre a listában maradna). A szöveg a teljes névre vagy egyértelmű
+-- keresztnévre illeszkedhet, kis-nagybetűtől függetlenül. Üres szövegre a
+-- saját karakterek listáját írja ki. A Guild adatai nem változnak.
+function GC.ForgetOwnChar(text)
+  text = Norm(text)
+  local chars = GC.OwnChars()
+  if text == "" then
+    GC.Print(L.FORGET_LIST)
+    for _, c in ipairs(chars) do
+      DEFAULT_CHAT_FRAME:AddMessage("  |cff73b3ff" .. GC.Safe(c.name) .. "|r"
+        .. (c.current and GC.Safe(L.FORGET_CURRENT) or ""))
+    end
+    return false
+  end
+  local hits = {}
+  for _, c in ipairs(chars) do
+    local ln = string.lower(c.name)
+    if ln == text then hits = { c } break end
+    if string.match(ln, "^(%S+)") == text then hits[#hits + 1] = c end
+  end
+  if #hits == 0 then
+    GC.Print(string.format(L.FORGET_NONE, text))
+    return false
+  elseif #hits > 1 then
+    local names = {}
+    for _, c in ipairs(hits) do names[#names + 1] = c.name end
+    GC.Print(string.format(L.FORGET_AMBIG, table.concat(names, ", ")))
+    return false
+  end
+  local c = hits[1]
+  if c.current then
+    GC.Print(L.FORGET_SELF)
+    return false
+  end
+  GC.db.chars[c.guid] = nil
+  GC.db.charNames[c.guid] = nil
+  GC.db.selfNames[c.guid] = nil
+  GC.Print(string.format(L.FORGET_DONE, c.name))
+  if GC.members and GC.members[c.name] then GC.Print(L.FORGET_GUILD) end
+  GC.NotifyDataChanged()
+  return true
+end
+
+-- A kereső forrása: az aktuális Guild tagjai, kiegészítve a saját karakterekkel.
+-- Ha egy saját karakter guildtag is, a saját mentett adata lép a guild-bejegyzés
+-- helyére (egy név = egy sor, nincs duplikátum). A Guild adatai (GC.members)
+-- nem változnak: a szinkron továbbra is csak azokat látja.
+-- Visszatérés: { [név] = { member =, own = true|nil, guid = } }.
+local cmap, cmapVersion = nil, -1
+
+function GC.Crafters()
+  if cmap and cmapVersion == GC.dataVersion then return cmap end
+  cmap = {}
+  if GC.members then
+    for name, m in pairs(GC.members) do cmap[name] = { member = m } end
+  end
+  if GC.db then
+    for _, c in ipairs(GC.OwnChars()) do
+      cmap[c.name] = { member = c.member, own = true, guid = c.guid }
+    end
+  end
+  cmapVersion = GC.dataVersion
+  return cmap
+end
+
+-- Receptindex: szakmánként minden recept, és hogy ki tudja (GC.Crafters: a
+-- Guild tagjai és a saját karakterek). Az adatváltozásig gyorsítótárazva.
+-- e.own: a recept valamelyik saját karakternek megvan.
 local idx, idxVersion = nil, -1
 
 function GC.GetIndex()
@@ -1250,29 +1395,29 @@ function GC.GetIndex()
   end
 
   local unresolved = 0
-  if GC.members then
-    for mname, m in pairs(GC.members) do
-      for key, rec in pairs(m.profs) do
-        local bucket = idx.byProf[key]
-        if bucket then
-          bucket.members[mname] = true
-          for id in pairs(rec.recipes) do
-            local e = bucket.map[id]
-            if not e then
-              local n = GC.RecipeName(id)
-              if not n then
-                unresolved = unresolved + 1
-                n = string.format(L.RECIPE_N, id)
-              end
-              e = { id = id, key = key, name = n, lname = string.lower(n), crafters = {} }
-              bucket.map[id] = e
-              bucket.list[#bucket.list + 1] = e
-              idx.all[#idx.all + 1] = e
+  for mname, ci in pairs(GC.Crafters()) do
+    local m = ci.member
+    for key, rec in pairs(m.profs or {}) do
+      local bucket = idx.byProf[key]
+      if bucket and rec.recipes then
+        bucket.members[mname] = true
+        for id in pairs(rec.recipes) do
+          local e = bucket.map[id]
+          if not e then
+            local n = GC.RecipeName(id)
+            if not n then
+              unresolved = unresolved + 1
+              n = string.format(L.RECIPE_N, id)
             end
-            e.crafters[#e.crafters + 1] = {
-              name = mname, skill = rec.skill or 0, max = rec.max or 0, member = m,
-            }
+            e = { id = id, key = key, name = n, lname = string.lower(n), crafters = {} }
+            bucket.map[id] = e
+            bucket.list[#bucket.list + 1] = e
+            idx.all[#idx.all + 1] = e
           end
+          e.crafters[#e.crafters + 1] = {
+            name = mname, skill = rec.skill or 0, max = rec.max or 0, member = m, own = ci.own,
+          }
+          if ci.own then e.own = true end
         end
       end
     end
@@ -1294,18 +1439,18 @@ function GC.GetIndex()
   return idx
 end
 
-local function Norm(text)
-  return string.lower(strtrim(text or ""))
-end
-
-local function IsOnline(name)
-  local r = GC.roster[name]
-  return (r and r.online) and true or false
+-- Sorrend a crafterek között: te, saját karakterek, online, offline
+local function CrafterRank(c)
+  if c.isSelf then return 0 end
+  if c.own then return 1 end
+  if c.online then return 2 end
+  return 3
 end
 
 -- Szakma-csempék adatai: receptek száma, craftolók száma, online craftolók.
 -- hideOffline mellett csak azok a receptek számítanak, amelyeknek van online
--- craftolója (ugyanaz a szabály, mint a FilterRecipes-ben).
+-- craftolója vagy saját karakteren megvan (ugyanaz a szabály, mint a
+-- FilterRecipes-ben).
 function GC.ProfStats(key, hideOffline)
   local bucket = GC.GetIndex().byProf[key]
   if not bucket then return 0, 0, 0 end
@@ -1318,8 +1463,12 @@ function GC.ProfStats(key, hideOffline)
   if hideOffline then
     nR = 0
     for _, e in ipairs(bucket.list) do
-      for _, c in ipairs(e.crafters) do
-        if IsOnline(c.name) then nR = nR + 1 break end
+      if e.own then
+        nR = nR + 1
+      else
+        for _, c in ipairs(e.crafters) do
+          if IsOnline(c.name) then nR = nR + 1 break end
+        end
       end
     end
   end
@@ -1341,7 +1490,8 @@ function GC.GuildStats()
 end
 
 -- Receptlista szűrése: szakma (vagy nil = mind), keresőszöveg, offline rejtése
--- A szöveg a recept nevére VAGY egy crafter nevére illeszkedhet.
+-- A szöveg a recept nevére VAGY egy crafter nevére illeszkedhet. A saját
+-- karakteren meglévő receptek elöl állnak, és az offline-rejtés nem hat rájuk.
 function GC.FilterRecipes(key, text, hideOffline)
   local index = GC.GetIndex()
   local src
@@ -1353,7 +1503,7 @@ function GC.FilterRecipes(key, text, hideOffline)
   end
   text = Norm(text)
 
-  local out = {}
+  local out, rest = {}, {}
   for _, e in ipairs(src) do
     local on = 0
     for _, c in ipairs(e.crafters) do
@@ -1370,59 +1520,67 @@ function GC.FilterRecipes(key, text, hideOffline)
         end
       end
     end
-    if ok and not (hideOffline and on == 0) then out[#out + 1] = e end
+    if ok and (e.own or not (hideOffline and on == 0)) then
+      if e.own then out[#out + 1] = e else rest[#rest + 1] = e end
+    end
   end
+  for _, e in ipairs(rest) do out[#out + 1] = e end
   return out
 end
 
--- Egy recept craftolói: online elöl, utána név szerint
+-- Egy recept craftolói: te, saját karakterek, online, offline; azon belül név szerint
 function GC.EntryCrafters(e)
   local out = {}
   for _, c in ipairs(e.crafters) do
     local r = GC.roster[c.name]
+    local online = IsOnline(c.name)
     out[#out + 1] = {
       name = c.name, skill = c.skill, max = c.max,
-      online = (r and r.online) and true or false,
-      status = r and r.status,
+      online = online,
+      status = online and r and r.status or nil,
       class = (r and r.class) or (c.member and c.member.class),
       isSelf = (c.name == GC.me),
+      own = c.own,
     }
   end
   table.sort(out, function(a, b)
-    if a.online ~= b.online then return a.online end
+    local ra, rb = CrafterRank(a), CrafterRank(b)
+    if ra ~= rb then return ra < rb end
     return a.name < b.name
   end)
   return out
 end
 
 
--- Egy szakma craftolói (csempékhez): online elöl, azon belül magas szint elöl,
--- majd név szerint. withOffline nélkül az offline tagok kimaradnak; a számuk
--- mindig külön visszaadva.
+-- Egy szakma craftolói (csempékhez): te, saját karakterek, online, offline;
+-- azon belül magas szint elöl, majd név szerint. withOffline nélkül az offline
+-- guildtagok kimaradnak (a saját karakterek soha); a számuk mindig külön
+-- visszaadva.
 function GC.ProfCrafters(key, withOffline)
   local out, offline = {}, 0
-  if GC.members then
-    for name, m in pairs(GC.members) do
-      local rec = m.profs[key]
-      if rec and (rec.count or 0) > 0 then
-        local online = IsOnline(name)
-        if not online then offline = offline + 1 end
-        if online or withOffline then
-          local r = GC.roster[name]
-          out[#out + 1] = {
-            name = name, skill = rec.skill or 0, max = rec.max or 0,
-            count = rec.count or 0,
-            class = (r and r.class) or m.class,
-            status = online and r and r.status or nil,
-            online = online,
-            isSelf = (name == GC.me),
-          }
-        end
+  for name, ci in pairs(GC.Crafters()) do
+    local m = ci.member
+    local rec = m.profs and m.profs[key]
+    if rec and (rec.count or 0) > 0 then
+      local online = IsOnline(name)
+      if not online and not ci.own then offline = offline + 1 end
+      if online or ci.own or withOffline then
+        local r = GC.roster[name]
+        out[#out + 1] = {
+          name = name, skill = rec.skill or 0, max = rec.max or 0,
+          count = rec.count or 0,
+          class = (r and r.class) or m.class,
+          status = online and r and r.status or nil,
+          online = online,
+          isSelf = (name == GC.me),
+          own = ci.own,
+        }
       end
     end
   end
   table.sort(out, function(a, b)
-    if a.online ~= b.online then return a.online end
+    local ra, rb = CrafterRank(a), CrafterRank(b)
+    if ra ~= rb then return ra < rb end
     if a.skill ~= b.skill then return a.skill > b.skill end
     return a.name < b.name
   end)
@@ -1433,8 +1591,9 @@ end
 -- Visszatérés: lapos lista ({header=true,cat=,n=} és {id=,name=,cat=} sorok),
 -- a találatok száma, az összes recept száma.
 function GC.PlayerRecipeRows(name, key, text, collapsed)
-  local m = GC.members and GC.members[name]
-  local rec = m and m.profs[key]
+  local ci = GC.Crafters()[name]
+  local m = ci and ci.member
+  local rec = m and m.profs and m.profs[key]
   if not rec then return {}, 0, 0 end
 
   text = Norm(text)

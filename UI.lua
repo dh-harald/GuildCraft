@@ -10,6 +10,9 @@
     * Lista nézet (kereséskor): bal oldalon a receptek, jobb oldalon az adott recept
       craftolói (online = zöld, kattintható; offline = szürke, nem kattintható)
 
+  A saját karakterek (te és a többi karaktered) mindenhol kékek, elöl állnak,
+  whispert nem kapnak, és az offline-kapcsoló nem rejti el őket.
+
   A lekerekítés külső textúrafájl nélkül készül: a sarkokat 1 pixeles
   csíkokból építjük fel (BuildShape), így tetszőleges méretre skálázódik.
 ]]
@@ -35,6 +38,9 @@ local C = {
   onlineHov  = { 0.100, 0.230, 0.150, 1.00 },
   offline    = { 0.080, 0.085, 0.100, 0.70 },
   offlineHov = { 0.125, 0.130, 0.155, 0.90 },
+  own        = { 0.065, 0.110, 0.200, 0.95 },   -- saját karakter (kék)
+  ownHov     = { 0.090, 0.150, 0.270, 1.00 },
+  blue       = { 0.45, 0.70, 1.00, 1 },
   none       = { 0, 0, 0, 0 },
   btn        = { 0.150, 0.165, 0.205, 1 },
   btnHover   = { 0.210, 0.230, 0.285, 1 },
@@ -356,6 +362,11 @@ function UI.Whisper(name, recipeId)
     GC.Print(L.WHISPER_SELF)
     return
   end
+  local ci = GC.Crafters()[name]
+  if ci and ci.own then
+    GC.Print(string.format(L.WHISPER_OWN, name))
+    return
+  end
   local info = GC.roster[name]
   if not (info and info.online) then
     GC.Print(string.format(L.WHISPER_OFFLINE, name))
@@ -443,7 +454,13 @@ local function UpdateRecipeRow(row, e)
 
   row.name:SetText(e.name)
   row.sub:SetText(CrafterPreview(e))
-  if (e.onlineCount or 0) > 0 then
+  if e.own then
+    -- valamelyik saját karakterednek megvan: kék
+    row.bar:SetColorTexture(C.blue[1], C.blue[2], C.blue[3], 1)
+    SetColor(row.name, C.text)
+    row.count:SetText(L.OWN_HAVE)
+    SetColor(row.count, C.blue)
+  elseif (e.onlineCount or 0) > 0 then
     row.bar:SetColorTexture(C.green[1], C.green[2], C.green[3], 1)
     SetColor(row.name, C.text)
     row.count:SetText(string.format(L.ONLINE_COUNT, e.onlineCount))
@@ -532,22 +549,25 @@ local function UpdateCrafterRow(row, c)
     row.info:SetText("")
   end
 
-  if c.online then
+  if c.own or c.isSelf then
+    -- SAJÁT KARAKTER (te is): kék, NEM kattintható, whisper nincs
+    row.name:SetTextColor(r, g, b, 1)
+    SetColor(row.info, C.dim)
+    row.bar:SetColorTexture(C.blue[1], C.blue[2], C.blue[3], 1)
+    row.baseC, row.hoverC = C.own, C.own
+    row:EnableMouse(false)
+    row.whisper:Hide()
+    row.state:SetText(c.isSelf and L.STATE_YOU or L.STATE_OWN)
+    SetColor(row.state, C.blue)
+  elseif c.online then
     -- ONLINE: zöld, kattintható
     row.name:SetTextColor(r, g, b, 1)
     SetColor(row.info, C.dim)
     row.bar:SetColorTexture(C.green[1], C.green[2], C.green[3], 1)
     row.baseC, row.hoverC = C.online, C.onlineHov
-    if c.isSelf then
-      row:EnableMouse(false)
-      row.whisper:Hide()
-      row.state:SetText(L.STATE_YOU)
-      SetColor(row.state, C.green)
-    else
-      row:EnableMouse(true)
-      row.whisper:Show()
-      row.state:SetText("")
-    end
+    row:EnableMouse(true)
+    row.whisper:Show()
+    row.state:SetText("")
   else
     -- OFFLINE: szürke, NEM kattintható
     row.name:SetTextColor(0.5, 0.5, 0.54, 1)
@@ -625,8 +645,9 @@ local function CreateTileRow(parent)
   return row
 end
 
--- Az offline crafter csempéje szürke, de kattintható: a receptjei megnézhetők,
--- whisper-lehetőség a játékos nézetben sem jelenik meg neki.
+-- A saját karakter (te is) csempéje kék, az offline crafteré szürke; mindegyik
+-- kattintható: a receptjei megnézhetők, whisper-lehetőség a játékos nézetben
+-- csak online guildtagnak jelenik meg.
 local function FillCrafterTile(t, c)
   t.crafter = c
   t:Show()
@@ -638,7 +659,13 @@ local function FillCrafterTile(t, c)
     elseif c.status == 2 then label = label .. L.DND end
   end
   t.name:SetText(label)
-  if c.online then
+  if c.own or c.isSelf then
+    t.name:SetTextColor(ClassColor(c.class))
+    SetColor(t.level, C.text)
+    t.dot:SetColorTexture(C.blue[1], C.blue[2], C.blue[3], 1)
+    t.barFill:SetColorTexture(C.blue[1], C.blue[2], C.blue[3], 1)
+    t.baseC, t.hoverC = C.own, C.ownHov
+  elseif c.online then
     t.name:SetTextColor(ClassColor(c.class))
     SetColor(t.level, C.text)
     t.dot:SetColorTexture(C.green[1], C.green[2], C.green[3], 1)
@@ -665,7 +692,10 @@ local function FillCrafterTile(t, c)
   else
     t.barFill:Hide()
   end
-  t.rec:SetText(string.format(c.online and L.TILE_RECIPES or L.TILE_RECIPES_OFF, c.count or 0))
+  local fmt = L.TILE_RECIPES_OFF
+  if c.own or c.isSelf then fmt = L.TILE_RECIPES_OWN
+  elseif c.online then fmt = L.TILE_RECIPES end
+  t.rec:SetText(string.format(fmt, c.count or 0))
 
   t.hp, t.ht = 0, 0
   t:SetScript("OnUpdate", nil)
@@ -1020,8 +1050,9 @@ function UI.RefreshRight(reset)
   local nAll, nOn = #crafters, 0
   for _, c in ipairs(crafters) do if c.online then nOn = nOn + 1 end end
   if GC.db.ui.hideOffline then
+    -- a saját karakterek az offline-rejtéstől függetlenül látszanak
     local only = {}
-    for _, c in ipairs(crafters) do if c.online then only[#only + 1] = c end end
+    for _, c in ipairs(crafters) do if c.online or c.own then only[#only + 1] = c end end
     crafters = only
   end
 
@@ -1046,11 +1077,15 @@ function UI.RefreshCrafters()
   local list, offline = GC.ProfCrafters(key, showOff)
 
   UI.crIcon:SetTexture(PROF_ICONS[key])
-  if showOff then
-    UI.crHead:SetText(string.format(L.CRAFTERS_HEAD_ALL, GC.ProfName(key), #list - offline, offline))
-  else
-    UI.crHead:SetText(string.format(L.CRAFTERS_HEAD, GC.ProfName(key), #list))
+  local nOn, nOwn = 0, 0
+  for _, c in ipairs(list) do
+    if c.online then nOn = nOn + 1
+    elseif c.own then nOwn = nOwn + 1 end
   end
+  local head = string.format(L.CRAFTERS_HEAD, GC.ProfName(key), nOn)
+  if nOwn > 0 then head = head .. string.format(L.CRAFTERS_HEAD_OWN, nOwn) end
+  if showOff and offline > 0 then head = head .. string.format(L.CRAFTERS_HEAD_OFF, offline) end
+  UI.crHead:SetText(head)
 
   local rows = {}
   for i = 1, #list, TILES_PER_ROW do
@@ -1075,8 +1110,9 @@ end
 
 function UI.RefreshPlayer()
   local name, key = UI.playerName, UI.profKey
-  local m = GC.members and GC.members[name]
-  local rec = m and m.profs[key]
+  local ci = GC.Crafters()[name]
+  local m = ci and ci.member
+  local rec = m and m.profs and m.profs[key]
   if not rec then
     -- a játékos adata eltűnt (pl. Guild váltás): vissza a csempékhez
     UI.playerName = nil
@@ -1086,7 +1122,8 @@ function UI.RefreshPlayer()
   end
 
   local r = GC.roster[name]
-  local online = (r and r.online) and true or false
+  local online = GC.IsOnline(name)
+  local ownAlt = ci.own and name ~= GC.me
   UI.playerOnline = online
 
   local label = name
@@ -1102,7 +1139,10 @@ function UI.RefreshPlayer()
     UI.plSub:SetText(string.format(L.PLAYER_SUB, GC.ProfName(key), skill, max, total))
   end
 
-  if online then
+  if ownAlt then
+    UI.plState:SetText(L.PLAYER_OWN)
+    SetColor(UI.plState, C.blue)
+  elseif online then
     UI.plState:SetText(L.PLAYER_ONLINE)
     SetColor(UI.plState, C.green)
   else
@@ -1694,10 +1734,13 @@ SlashCmdList["GUILDCRAFT"] = function(msg)
     end
   elseif cmd == "takarít" or cmd == "takarit" or cmd == "prune" then
     GC.PruneMembers(false)
+  elseif cmd == "felejt" or cmd == "forget" then
+    GC.ForgetOwnChar(rest)
   elseif cmd == "töröl" or cmd == "torol" or cmd == "reset" then
     if rest == "igen" then
       GC.db.guilds = {}
       GC.db.chars = {}
+      GC.db.charNames = {}
       GC.db.members = nil
       wipe(GC.db.names)
       wipe(GC.db.links)
